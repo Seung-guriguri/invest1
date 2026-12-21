@@ -17,6 +17,7 @@
  * ===================================================================== */
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { tgPost, failReason } from './lib/telegram.mjs';
 
 const args = process.argv.slice(2);
@@ -163,12 +164,34 @@ async function sendTelegram(text, chat = TG_CHAT) {
 const kstDate = d => new Date(d.getTime() + 9 * 3600000).toISOString().slice(0, 10);
 
 /** 작동 점검 항목 (텔레그램 알림용) */
-function checkHealth(latest, ai) {
+// 실패 메시지('Yahoo:^KS11 → HTTP 429 / …')에서 첫 출처와 일시 장애 여부를 뽑음
+const PROVIDER = { Yahoo: 'Yahoo', FRED: 'FRED', ECOS: '한국은행', EIA: 'EIA' };
+export function failCause(msg = '') {
+  const m = /^([A-Za-z]+)[:\s]/.exec(msg);
+  const who = (m && PROVIDER[m[1]]) || (m ? m[1] : '기타');
+  const transient = /HTTP (429|5\d\d)|timeout|timed out|fetch failed|ECONNRESET|aborted/i.test(msg);
+  return { who, rateLimited: /HTTP 429/.test(msg), transient };
+}
+
+export function checkHealth(latest, ai, prevHealth = []) {
   const out = [];
   const errors = latest.errors || [];
   const fresh = errors.filter(e => !e.keptPrevious).length, kept = errors.filter(e => e.keptPrevious).length;
   if (errors.length >= 10) {
-    out.push({ id: 'health_fetch', text: `⚠️ 데이터 수집 점검 필요\n이번 수집에서 ${errors.length}개 지표를 못 받았어요 (이전 값 유지 ${kept} · 값 없음 ${fresh}).\n한국은행·EIA·Yahoo 등 출처 장애일 수 있어요. 다음 수집에서 자동으로 다시 시도합니다.` });
+    const causes = errors.map(e => failCause(e.message));
+    const byWho = {};
+    for (const c of causes) { const k = c.who + (c.rateLimited ? ' 접속 제한(429)' : ''); byWho[k] = (byWho[k] || 0) + 1; }
+    const breakdown = Object.entries(byWho).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}개`).join(' · ');
+    // 모두 일시 장애이고 이전 값이 남아 있으면(화면엔 직전 값) 한 번은 넘기고, 다음 수집에서도 이어질 때만 알림
+    const onlyTransient = !fresh && causes.every(c => c.transient);
+    if (onlyTransient && !prevHealth.includes('health_fetch')) {
+      out.push({ id: 'health_fetch', quiet: true, text: `데이터 수집 일시 장애 ${errors.length}개 (${breakdown}) — 다음 수집에서도 이어지면 알림` });
+    } else {
+      const hint = causes.some(c => c.rateLimited)
+        ? '출처가 요청이 많다며 잠시 접속을 막은 경우(429)예요. 보통 몇 분~몇 시간 뒤 풀리고, 화면에는 직전 값이 그대로 보입니다.'
+        : '출처 서버 장애일 수 있어요. 다음 수집에서 자동으로 다시 시도합니다.';
+      out.push({ id: 'health_fetch', text: `⚠️ 데이터 수집 점검 필요\n이번 수집에서 ${errors.length}개 지표를 못 받았어요 (이전 값 유지 ${kept} · 값 없음 ${fresh}).\n원인: ${breakdown}\n${hint}` });
+    }
   }
   // 매일 움직이는 핵심 지표가 5일 넘게 멈췄으면
   // 기준(일): 미국 국채금리(FRED)는 발표가 하루 늦고 미국 채권시장 휴일(콜럼버스데이 등)이 끼면 5일을 넘기기 쉬워 7일
@@ -239,9 +262,10 @@ async function main() {
   }
 
   // ── 작동 점검: 수집 실패가 많거나 핵심 지표가 멈췄을 때, 평일 오후까지 오늘 브리핑이 없을 때 (하루 한 번만) ──
-  const health = checkHealth(latest, AI_PREV ? await readFile(AI_PREV, 'utf8').then(JSON.parse).catch(() => null) : null);
+  const health = checkHealth(latest, AI_PREV ? await readFile(AI_PREV, 'utf8').then(JSON.parse).catch(() => null) : null, prev.health || []);
   const todayKst = kstDate(new Date());
   for (const h of health) {
+    if (h.quiet) { console.log(`  작동 점검: ${h.text}`); continue; }
     if (lastSent[h.id] && kstDate(new Date(lastSent[h.id])) === todayKst) continue;   // 오늘 이미 보냄
     console.log(`  작동 점검: ${h.text.split('\n')[0]}`);
     if (!TG_TOKEN || !TG_CHAT) continue;
@@ -255,4 +279,6 @@ async function main() {
   console.log(active.length ? `긴급 경고 ${active.length}건: ${active.map(a => `${a.level} ${a.title} — ${a.points[0]}`).join(' / ')}` : '긴급 경고 없음');
 }
 
-main().catch(e => console.log(`경고 판단 오류: ${e.message}`)).then(() => process.exit(0));
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(e => console.log(`경고 판단 오류: ${e.message}`)).then(() => process.exit(0));
+}

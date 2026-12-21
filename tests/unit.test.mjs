@@ -13,6 +13,7 @@ import { readPairs, linkHealth, linkBlock, linkTelegram, linkJson, summary as li
 import { obsAsOf, rateDecomp, seasonDevAt, oilTightness, basketIndex, goldRealGap, yoySameWeek } from '../scripts/lib/combo.mjs';
 import { SOURCES } from '../scripts/sources.mjs';
 import { tgPost, failReason } from '../scripts/lib/telegram.mjs';
+import { checkHealth, failCause } from '../scripts/alerts.mjs';
 import { lastTrade, frontAt, ticker as futTicker, contractsFor, curveSpread, curveState } from '../scripts/lib/curve.mjs';
 import { loadConfig } from '../scripts/lib/config.mjs';
 import { validateData } from '../scripts/validate-data.mjs';
@@ -782,4 +783,24 @@ test('AI 조합 재료: 원유 기간 구조 판정·전환·재고와 같은 �
   // 이력이 한 달이 안 되면 전환 판단 없이
   const l2 = macroLines([{ id: 'brent_curve', value: -1.2, chg_1m: null, date: '2026-11-23' }], {}).lines[0];
   assert.match(l2, /\[브렌트 콘탱고\].*1개월 이력 부족/);
+});
+
+test('수집 점검 알림: 일시 장애(429)는 한 번 넘기고 이어질 때 출처별로 알림', () => {
+  const errs = [
+    ...Array.from({ length: 12 }, (_, i) => ({ id: 'y' + i, message: 'Yahoo:^KS11 → HTTP 429', keptPrevious: true })),
+    { id: 'f', message: 'Yahoo:^SOX → HTTP 429 / 대체 소스(FRED:DEXKOUS)가 이전 값보다 오래됨', keptPrevious: true }
+  ];
+  assert.deepEqual(failCause(errs[0].message), { who: 'Yahoo', rateLimited: true, transient: true });
+  assert.equal(failCause('ECOS:901Y009 → 응답 없음').who, '한국은행');
+  const latest = { errors: errs, series: {} };
+  const first = checkHealth(latest, null, []).find(h => h.id === 'health_fetch');
+  assert.ok(first.quiet);                                   // 처음 한 번은 조용히(기록만)
+  const second = checkHealth(latest, null, ['health_fetch']).find(h => h.id === 'health_fetch');
+  assert.ok(!second.quiet);
+  assert.match(second.text, /원인: Yahoo 접속 제한\(429\) 13개/);
+  assert.match(second.text, /429/);
+  // 값 자체가 없거나 일시 장애가 아닌 실패는 바로 알림
+  const hard = checkHealth({ errors: Array.from({ length: 10 }, (_, i) => ({ id: 'e' + i, message: 'EIA:PET → HTTP 403', keptPrevious: true })), series: {} }, null, []).find(h => h.id === 'health_fetch');
+  assert.ok(!hard.quiet);
+  assert.match(hard.text, /원인: EIA 10개/);
 });
