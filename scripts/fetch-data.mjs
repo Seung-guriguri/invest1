@@ -128,14 +128,24 @@ const NO_SPIKE = new Set(['aux_rrp', 'wti_curve', 'brent_curve']);
 const yearsAgo = n => { const d = new Date(); d.setFullYear(d.getFullYear() - n); return d; };
 const round = v => Number(Number(v).toPrecision(8));
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const RETRY_WAIT_MS = Number(process.env.FETCH_RETRY_WAIT_MS ?? 45000);   // 1차 실패 지표 재시도 전 대기
 
 class SkipError extends Error {}
+
+// Yahoo 접속 제한(HTTP 429): 깃허브 실행 서버 IP 가 잠시 막히면 모든 Yahoo 요청이 몇 분간 429 를 받음.
+// 여러 번 연달아 429 가 나오면 남은 Yahoo 요청은 바로 건너뛰고(계속 두드리면 제한이 길어짐), 수집 끝에 잠시 쉬었다 다시 받음
+const yahoo = { hits: 0, blocked: false };
+const YAHOO_TRIP = 3;
+const isYahoo = url => url.includes('finance.yahoo.com');
 
 async function getJSON(url, headers = {}, tries = 3) {
   let last;
   for (let i = 0; i < tries; i++) {
     try {
+      if (yahoo.blocked && isYahoo(url)) { const e = new Error('HTTP 429 (Yahoo 접속 제한 — 잠시 뒤 다시 받음)'); e.fatal = true; throw e; }
       const res = await fetch(url, { headers: { 'user-agent': UA, accept: 'application/json', ...headers } });
+      if (res.status === 429 && isYahoo(url) && ++yahoo.hits >= YAHOO_TRIP && !yahoo.blocked) { yahoo.blocked = true; console.log('  · Yahoo 접속 제한(HTTP 429) 감지 → 남은 Yahoo 요청은 건너뛰고 나중에 다시 받음'); }
+      if (res.status >= 200 && res.status < 300 && isYahoo(url)) yahoo.hits = 0;
       if (res.status === 429 || res.status >= 500) throw new Error(`HTTP ${res.status}`);
       if (!res.ok) { const e = new Error(`HTTP ${res.status}`); e.fatal = true; throw e; }
       return await res.json();
@@ -631,7 +641,13 @@ async function main() {
   const errors = [];
   const warnings = [];   // 급변 등 확인이 필요한 지표 (값은 유지)
   const entries = Object.entries(SOURCES);
-  await pool(entries, 4, async ([id, sources]) => {
+  const failed = new Map();   // 1차에서 못 받은 지표 → 잠시 뒤 한 번 더
+  const attempt = final => async ([id, sources]) => {
+    // 1차 실패는 기록만 해 두고 재시도에서 확정 (재시도에서도 실패하면 아래 기록 그대로)
+    const fail = (rec, line) => {
+      if (!final) { failed.set(id, sources); console.log(`  · ${id.padEnd(12)} 1차 실패 (${rec.message.slice(0, 80)}) → 나중에 다시`); return; }
+      errors.push(rec); console.log(line);
+    };
     try {
       const got = await collect(id, sources);
       // 1순위 소스 실패로 대체 소스를 썼는데, 그 값이 이전에 받아 둔 값보다 오래됐으면 이전 값 유지
@@ -639,8 +655,8 @@ async function main() {
       const prev = previous && previous.series && previous.series[id];
       if (got.fallbackReason && prev && prev.obs && prev.obs.length && prev.obs[prev.obs.length - 1][0] > got.obs[got.obs.length - 1][0]) {
         series[id] = prev;
-        errors.push({ id, message: `${got.fallbackReason} / 대체 소스(${got.source})가 이전 값보다 오래됨`, keptPrevious: true });
-        console.log(`✗ ${id.padEnd(12)} 대체 소스 ${got.source} 가 더 오래됨 → 이전 값 유지`);
+        fail({ id, message: `${got.fallbackReason} / 대체 소스(${got.source})가 이전 값보다 오래됨`, keptPrevious: true },
+          `✗ ${id.padEnd(12)} 대체 소스 ${got.source} 가 더 오래됨 → 이전 값 유지`);
         return;
       }
       delete got.fallbackReason;
@@ -667,10 +683,18 @@ async function main() {
     } catch (e) {
       const prev = previous && previous.series && previous.series[id];
       if (prev) series[id] = prev;
-      errors.push({ id, message: e.message, keptPrevious: !!prev });
-      console.log(`✗ ${id.padEnd(12)} ${e.message}${prev ? '  (이전 값 유지)' : ''}`);
+      fail({ id, message: e.message, keptPrevious: !!prev }, `✗ ${id.padEnd(12)} ${e.message}${prev ? '  (이전 값 유지)' : ''}`);
     }
-  });
+  };
+  await pool(entries, 4, attempt(false));
+  if (failed.size) {
+    // 일시 장애(접속 제한·서버 오류)는 잠깐 뒤 풀리는 경우가 많아 한 번 더. Yahoo 가 막혔으면 조금 더 오래 쉼
+    const wait = yahoo.blocked ? RETRY_WAIT_MS * 2 : RETRY_WAIT_MS;
+    console.log(`\n1차 실패 ${failed.size}개${yahoo.blocked ? ' (Yahoo 접속 제한)' : ''} → ${Math.round(wait / 1000)}초 뒤 다시 받기`);
+    await sleep(wait);
+    yahoo.hits = 0; yahoo.blocked = false;
+    await pool([...failed], 2, attempt(true));
+  }
 
   // ── 계산 지표: 다른 지표들로 만드는 값 ──
   for (const [id, def] of Object.entries(COMPUTED)) {
